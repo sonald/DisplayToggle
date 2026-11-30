@@ -22,13 +22,30 @@ func activeDisplays() -> [CGDirectDisplayID] {
     return ids.prefix(Int(n)).filter { CGDisplayVendorNumber($0) != 0x756E6B6E || CGDisplayModelNumber($0) != 0x76697274 }
 }
 
-func setDisplay(_ id: CGDirectDisplayID, enabled: Bool) -> String? {
+struct Change: Equatable {
+    let id: CGDirectDisplayID
+    let enable: Bool
+}
+
+/// The changes that leave exactly `target` on, given `on`. Nil when `target` is empty: that would be a black screen.
+func plan(from on: Set<CGDirectDisplayID>, to target: Set<CGDirectDisplayID>) -> [Change]? {
+    guard !target.isEmpty else { return nil }
+    // Enables first, so the transaction never asks for a moment with nothing on.
+    return target.subtracting(on).sorted().map { Change(id: $0, enable: true) }
+         + on.subtracting(target).sorted().map { Change(id: $0, enable: false) }
+}
+
+/// Takes the displays from `on` to exactly `target` in one transaction: one reconfiguration, all or nothing.
+func setDisplays(from on: Set<CGDirectDisplayID>, to target: Set<CGDirectDisplayID>) -> String? {
     guard let fn = configureDisplayEnabled else { return "CGSConfigureDisplayEnabled not available on this macOS" }
-    if !enabled && activeDisplays().count < 2 { return "Refusing: that is the only active display" }
+    guard let changes = plan(from: on, to: target) else { return "Refusing: that would turn off every display" }
+    if changes.isEmpty { return nil }
     var cfg: CGDisplayConfigRef?
     guard CGBeginDisplayConfiguration(&cfg) == .success else { return "CGBeginDisplayConfiguration failed" }
-    let err = fn(cfg, id, enabled)
-    guard err == .success else { CGCancelDisplayConfiguration(cfg); return "CGSConfigureDisplayEnabled: \(err.rawValue)" }
+    for c in changes {
+        let err = fn(cfg, c.id, c.enable)
+        guard err == .success else { CGCancelDisplayConfiguration(cfg); return "CGSConfigureDisplayEnabled: \(err.rawValue)" }
+    }
     // .forSession: a re-login or reboot always brings displays back.
     let done = CGCompleteDisplayConfiguration(cfg, .forSession)
     return done == .success ? nil : "CGCompleteDisplayConfiguration: \(done.rawValue)"
@@ -46,21 +63,49 @@ struct Display: Identifiable, Codable, Equatable {
     var offByApp: Bool   // we disabled it, so keep showing it as a tile
 }
 
+/// What the one-click switch does now. Derived from the real displays, so a stale saved layout
+/// (after sleep/wake brought everything back, or a tile flipped by hand) never shows the wrong button.
+enum QuickSwitch: Equatable { case builtinOnly, restore, none }
+
+func nextQuickSwitch(_ displays: [Display], saved: Set<CGDirectDisplayID>?) -> QuickSwitch {
+    guard let panel = displays.first(where: \.builtin) else { return .none }
+    if displays.contains(where: { !$0.builtin && $0.isOn }) { return .builtinOnly }
+    return panel.isOn && saved != nil ? .restore : .none
+}
+
 @MainActor final class Model: ObservableObject {
     @Published var displays: [Display] = []
     @Published var error: String?
+    /// The displays that were on before Built-in Only; Restore Layout turns exactly these back on.
+    /// Persisted so Restore still works after the app is relaunched.
+    @Published private(set) var saved: Set<CGDirectDisplayID>? {
+        didSet { UserDefaults.standard.set(saved.map { $0.map(Int.init) }, forKey: savedKey) }
+    }
     private let key = "knownDisplays"
+    private let savedKey = "savedLayout"
     // Last known state of every display we have seen, persisted so a disabled
     // display still has a tile (and a switch to come back) after relaunch.
     private var known: [CGDirectDisplayID: Display] = [:]
     // We forced the panel on because nothing else was left; turn it off again when an external returns.
     // ponytail: in memory only, so quitting while undocked just leaves the panel on.
     private var restoreBuiltinOff = false
+    // CGCompleteDisplayConfiguration delivers screen-change notifications before it returns, while the
+    // display list is half switched (seen on macOS 27.2: briefly empty, or still listing displays going off).
+    // refresh() must not act on that: it would forget the externals going off, or start a nested switch.
+    private var switching = false
+    // Externals coming back retrain their links for seconds after the switch returns, and the list can be
+    // empty for a moment (seen 1.3 s after a Restore). Rescuing then flashes the panel on and off again.
+    // ponytail: fixed 8 s grace, from one machine with two DisplayPort externals; a real black screen
+    // still gets the panel back, 8 s later than otherwise.
+    private var settledAt = Date.distantPast
 
     init() {
         if let data = UserDefaults.standard.data(forKey: key),
            let list = try? JSONDecoder().decode([Display].self, from: data) {
             known = Dictionary(uniqueKeysWithValues: list.map { ($0.id, $0) })
+        }
+        if let ids = UserDefaults.standard.array(forKey: savedKey) as? [Int] {
+            saved = Set(ids.map { CGDirectDisplayID($0) })
         }
         refresh()
         NotificationCenter.default.addObserver(forName: NSApplication.didChangeScreenParametersNotification,
@@ -80,6 +125,7 @@ struct Display: Identifiable, Codable, Equatable {
     }
 
     func refresh() {
+        guard !switching else { return }  // write() refreshes when the switch is done
         let active = activeDisplays()
         for id in active {
             known[id] = Display(id: id, name: name(of: id), bounds: CGDisplayBounds(id),
@@ -104,25 +150,63 @@ struct Display: Identifiable, Codable, Equatable {
 
         guard let panel = known.values.first(where: \.builtin)?.id else { return }
         if active.isEmpty {
-            error = setDisplay(panel, enabled: true)
+            guard Date() >= settledAt else { return }  // still settling; the 2 s timer checks again
+            error = write(from: [], to: [panel])
             if error == nil { restoreBuiltinOff = true }
         } else if restoreBuiltinOff, active.contains(panel), active.contains(where: { $0 != panel }) {
-            error = setDisplay(panel, enabled: false)
+            error = write(from: Set(active), to: Set(active).subtracting([panel]))
             if error == nil {
                 restoreBuiltinOff = false
                 known[panel]?.offByApp = true
-                DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { self.refresh() }
+                refresh()
             }
         }
     }
 
-    func toggle(_ d: Display) {
-        error = nil
-        if let err = setDisplay(d.id, enabled: !d.isOn) { error = err; return }
-        if d.builtin { restoreBuiltinOff = false }  // the user decided; don't override it later
-        if d.isOn { known[d.id]?.offByApp = true }
+    /// The only place the model changes displays. Holds refresh() off until the switch is done,
+    /// then refreshes once with the settled list.
+    private func write(from on: Set<CGDirectDisplayID>, to target: Set<CGDirectDisplayID>) -> String? {
+        switching = true
+        defer { switching = false }
+        let err = setDisplays(from: on, to: target)
+        settledAt = Date().addingTimeInterval(8)
         // ponytail: screen-change notification usually fires; the delayed refresh covers when it doesn't.
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { self.refresh() }
+        return err
+    }
+
+    func toggle(_ d: Display) {
+        let on = Set(activeDisplays())
+        _ = switchTo(d.isOn ? on.subtracting([d.id]) : on.union([d.id]), from: on)
+    }
+
+    /// Built-in only, or back to the layout saved when Built-in Only was used.
+    /// Returns true when it switched (the caller may close the popover; its display can be gone).
+    @discardableResult func quickSwitch() -> Bool {
+        let on = Set(activeDisplays())
+        switch quickSwitchAction {
+        case .builtinOnly:
+            guard let panel = known.values.first(where: \.builtin)?.id, switchTo([panel], from: on) else { return false }
+            saved = on
+            return true
+        case .restore:
+            return saved.map { switchTo($0, from: on) } ?? false
+        case .none:
+            return false
+        }
+    }
+
+    var quickSwitchAction: QuickSwitch { nextQuickSwitch(displays, saved: saved) }
+
+    /// Every switch the user asks for goes through here.
+    private func switchTo(_ target: Set<CGDirectDisplayID>, from on: Set<CGDirectDisplayID>) -> Bool {
+        error = write(from: on, to: target)
+        guard error == nil else { return false }
+        restoreBuiltinOff = false  // the user decided; don't override it later
+        // Mark before refresh() runs, or it forgets an external that is off.
+        for id in on.subtracting(target) { known[id]?.offByApp = true }
+        refresh()
+        return true
     }
 
     var builtinOn: Bool { displays.first(where: \.builtin)?.isOn ?? false }
@@ -180,16 +264,47 @@ struct DisplayTile: View {
     }
 }
 
+/// One button that flips between Built-in Only and Restore Layout. The same action as right-clicking the menu-bar icon.
+struct QuickSwitchButton: View {
+    @ObservedObject var model: Model
+    let onSwitched: () -> Void
+
+    var body: some View {
+        let action = model.quickSwitchAction
+        Button {
+            if model.quickSwitch() { onSwitched() }
+        } label: {
+            Label(action == .restore ? "Restore Layout" : "Built-in Only",
+                  systemImage: action == .restore ? "arrow.uturn.backward" : "laptopcomputer")
+        }
+        .buttonStyle(.bordered)
+        .controlSize(.small)
+        .tint(action == .restore ? .accentColor : nil)  // the way back stands out
+        .disabled(action == .none)
+        .help(help(action))
+    }
+
+    private func help(_ action: QuickSwitch) -> String {
+        switch action {
+        case .builtinOnly: "Turn off every external display and use only the built-in one. Right-click the menu-bar icon to do this in one click."
+        case .restore: "Turn back on the displays that were on before Built-in Only. Right-click the menu-bar icon to do this in one click."
+        case .none: "Only the built-in display is on."
+        }
+    }
+}
+
 struct LayoutView: View {
     @ObservedObject var model: Model
+    let onSwitched: () -> Void
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
-            HStack {
+            HStack(alignment: .firstTextBaseline, spacing: 8) {
                 Text("Displays").font(.headline)
-                Spacer()
                 Text("\(model.displays.filter(\.isOn).count) of \(model.displays.count) on")
                     .font(.caption).foregroundStyle(.secondary)
+                Spacer()
+                QuickSwitchButton(model: model, onSwitched: onSwitched)
             }
             GeometryReader { geo in
                 let union = model.displays.map(\.bounds).reduce(CGRect.null) { $0.union($1) }
@@ -210,7 +325,7 @@ struct LayoutView: View {
                     .font(.caption).foregroundStyle(.red).lineLimit(2)
             }
             HStack {
-                Text("Off displays reconnect on sleep/wake or re-login.")
+                Text("Right-click the menu-bar icon for Built-in Only / Restore.\nOff displays reconnect on sleep/wake or re-login.")
                     .font(.caption2).foregroundStyle(.tertiary)
                 Spacer()
                 Button("Quit") { NSApp.terminate(nil) }.controlSize(.small)
@@ -232,9 +347,14 @@ struct LayoutView: View {
         model = Model()
         popover.behavior = .transient
         popover.animates = true
-        popover.contentViewController = NSHostingController(rootView: LayoutView(model: model))
-        item.button?.action = #selector(togglePopover)
+        // The popover's display may be the one that just went off, so close it after a switch.
+        popover.contentViewController = NSHostingController(rootView: LayoutView(model: model) { [weak self] in
+            self?.popover.performClose(nil)
+        })
+        item.button?.action = #selector(clicked)
         item.button?.target = self
+        item.button?.sendAction(on: [.leftMouseUp, .rightMouseUp])
+        item.button?.toolTip = "Click: displays. Right-click: Built-in Only / Restore Layout."
         refreshIcon()
         NotificationCenter.default.addObserver(forName: NSApplication.didChangeScreenParametersNotification,
                                                object: nil, queue: .main) { [weak self] _ in self?.refreshIcon() }
@@ -247,14 +367,59 @@ struct LayoutView: View {
         }
     }
 
-    @objc func togglePopover() {
-        guard let button = item.button else { return }
+    @objc func clicked() {
+        guard NSApp.currentEvent?.type == .rightMouseUp else { togglePopover(); return }
+        popover.performClose(nil)
+        model.refresh()
+        // Nothing to do, or it failed: open the popover so the reason is visible.
+        if !model.quickSwitch() { showPopover() }
+    }
+
+    func togglePopover() {
         if popover.isShown { popover.performClose(nil); return }
         model.refresh()
+        showPopover()
+    }
+
+    func showPopover() {
+        guard let button = item.button else { return }
         popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
         popover.contentViewController?.view.window?.makeKey()
     }
 }
+
+// MARK: - Self-test (make test)
+
+func selfTest() -> Int32 {
+    var failures = 0
+    func expect<T: Equatable>(_ got: T, _ want: T, _ what: String) {
+        if got != want { failures += 1; print("FAIL \(what): got \(got), want \(want)") }
+    }
+    let panel: CGDirectDisplayID = 1, a: CGDirectDisplayID = 2, b: CGDirectDisplayID = 3
+    // plan
+    expect(plan(from: [a, b], to: [panel]), [Change(id: panel, enable: true), Change(id: a, enable: false), Change(id: b, enable: false)],
+           "built-in only while the panel is off: panel on and externals off in the same transaction")
+    expect(plan(from: [panel, a, b], to: [panel]), [Change(id: a, enable: false), Change(id: b, enable: false)],
+           "built-in only while the panel is on")
+    expect(plan(from: [panel], to: [a, b]), [Change(id: a, enable: true), Change(id: b, enable: true), Change(id: panel, enable: false)],
+           "restore a layout that had the panel off")
+    expect(plan(from: [a], to: [a]), [], "already there: nothing to do")
+    expect(plan(from: [a], to: []), nil, "turning off the last display is refused")
+    // quickSwitch
+    func d(_ id: CGDirectDisplayID, builtin: Bool = false, on: Bool) -> Display {
+        Display(id: id, name: "", bounds: .zero, builtin: builtin, isMain: false, isOn: on, offByApp: !on)
+    }
+    expect(nextQuickSwitch([d(panel, builtin: true, on: false), d(a, on: true)], saved: nil), .builtinOnly, "docked, panel off")
+    expect(nextQuickSwitch([d(panel, builtin: true, on: true), d(a, on: true)], saved: [a]), .builtinOnly,
+           "an external is on again (sleep/wake or by hand): the saved layout is stale")
+    expect(nextQuickSwitch([d(panel, builtin: true, on: true), d(a, on: false)], saved: [a]), .restore, "built-in only with a saved layout")
+    expect(nextQuickSwitch([d(panel, builtin: true, on: true), d(a, on: false)], saved: nil), .none, "built-in only, nothing to go back to")
+    expect(nextQuickSwitch([d(a, on: true)], saved: nil), .none, "no built-in panel known")
+    print(failures == 0 ? "self-test passed" : "self-test: \(failures) failed")
+    return failures == 0 ? 0 : 1
+}
+
+if CommandLine.arguments.contains("--self-test") { exit(selfTest()) }
 
 MainActor.assumeIsolated {
     let app = NSApplication.shared

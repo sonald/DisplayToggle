@@ -13,7 +13,10 @@ $(APP): DisplayToggle
 run: $(APP)
 	open $(APP)
 
+test: DisplayToggle
+	./DisplayToggle --self-test
+
 clean:
 	rm -rf DisplayToggle $(APP)
 
-.PHONY: all run clean
+.PHONY: all run test clean

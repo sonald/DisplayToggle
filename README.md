@@ -15,6 +15,7 @@ API: it can stop working after a macOS update.
 
 ```bash
 make run
+make test   # self-test of the switch planner and the Built-in Only / Restore button logic
 ```
 
 Produces `DisplayToggle.app` (menu-bar only, no Dock icon). Drag it into
@@ -28,6 +29,16 @@ flip it to disconnect or reconnect that display. A display that is off stays in 
 dimmed, dashed tile so you can bring it back. The main display shows a menu-bar strip on top.
 The menu-bar icon shows `laptopcomputer` when the panel is on and `laptopcomputer.slash` when off.
 
+**Built-in Only / Restore Layout.** The button in the popover header, or a right-click on the menu-bar
+icon, turns on the built-in panel and turns off every external display in one step. It remembers which
+displays were on, and the same button (now "Restore Layout") turns exactly those back on, including turning
+the panel off again if it was off before. Each switch is a single display transaction, so it either happens
+completely or not at all, and the screens reconfigure once. The button state comes from the real displays:
+once sleep/wake or a tile switch brings an external back, it offers Built-in Only again. The remembered set
+is kept in UserDefaults (`savedLayout`), so Restore still works after the app is relaunched.
+Verified on macOS 27.2 with two externals (one portrait) and the panel off: Built-in Only and Restore both
+land in one transaction, and macOS puts every display back at its old position and resolution by itself.
+
 ## Caveats
 
 - Needs at least one other display connected. The app refuses to turn off the built-in panel if it
@@ -37,6 +48,8 @@ The menu-bar icon shows `laptopcomputer` when the panel is on and `laptopcompute
   cancels that. Quitting the app while undocked also cancels it, leaving the panel on. Detection
   ignores the invisible placeholder display macOS adds at that moment (vendor `unkn`, model `virt`),
   so an OS update that changes those values would break it. Verified on macOS 27.2 by unplugging.
+  For 8 seconds after the app switches displays itself, this rescue waits: externals coming back retrain
+  their links and the display list can be empty for a moment, which would otherwise flash the panel on.
 - The change is per-session: log out, reboot, sleep/wake or close-and-reopen the lid brings the
   panel back on its own. The menu label follows the real state.
 - Every display's last known name and position is cached in UserDefaults, since a disconnected
